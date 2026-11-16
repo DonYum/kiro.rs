@@ -28,8 +28,13 @@ const MAX_RETRIES_PER_CREDENTIAL: usize = 3;
 /// 常规重试预算上限；可用凭据更多时仍保证至少完整遍历一轮。
 const MAX_TOTAL_RETRIES: usize = 64;
 
-const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
+/// 上游 429 未给 Retry-After 时的凭据冷却时长。
+const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 10;
+/// 上游 Retry-After 的下限：只防 0 秒，不再强行抬高上游给的更短等待。
+const MIN_RATE_LIMIT_COOLDOWN_SECS: u64 = 1;
 const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 300;
+/// 429 日志中记录的上游响应体最大字符数。
+const RATE_LIMIT_LOG_BODY_MAX_CHARS: usize = 500;
 
 /// API 调用结果：响应 + 实际使用的凭据 ID
 ///
@@ -388,11 +393,14 @@ impl KiroProvider {
                     tracing::warn!(
                         credential_id = ctx.id,
                         cooldown_secs = applied.as_secs(),
+                        retry_after_secs = retry_after.map(|d| d.as_secs()),
+                        body = %Self::truncate_for_log(&body),
                         "MCP 请求触发 429，已设置短冷却并切换凭据"
                     );
                 } else {
                     tracing::warn!(
                         credential_id = ctx.id,
+                        body = %Self::truncate_for_log(&body),
                         "MCP 请求触发容量不足类 429，不冷却凭据，仅切换"
                     );
                 }
@@ -698,12 +706,15 @@ impl KiroProvider {
                     tracing::warn!(
                         credential_id = ctx.id,
                         cooldown_secs = applied.as_secs(),
+                        retry_after_secs = retry_after.map(|d| d.as_secs()),
+                        body = %Self::truncate_for_log(&body),
                         "{} API 请求触发 429，已设置短冷却并切换凭据",
                         api_type
                     );
                 } else {
                     tracing::warn!(
                         credential_id = ctx.id,
+                        body = %Self::truncate_for_log(&body),
                         "{} API 请求触发容量不足类 429，不冷却凭据，仅切换",
                         api_type
                     );
@@ -847,7 +858,7 @@ impl KiroProvider {
 
     fn clamp_rate_limit_cooldown(duration: Duration) -> Duration {
         duration.clamp(
-            Duration::from_secs(DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
+            Duration::from_secs(MIN_RATE_LIMIT_COOLDOWN_SECS),
             Duration::from_secs(MAX_RATE_LIMIT_COOLDOWN_SECS),
         )
     }
@@ -859,6 +870,16 @@ impl KiroProvider {
         Some(Self::clamp_rate_limit_cooldown(retry_after.unwrap_or(
             Duration::from_secs(DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
         )))
+    }
+
+    fn truncate_for_log(body: &str) -> String {
+        let mut chars = body.chars();
+        let head: String = chars.by_ref().take(RATE_LIMIT_LOG_BODY_MAX_CHARS).collect();
+        if chars.next().is_some() {
+            format!("{}…", head)
+        } else {
+            head
+        }
     }
 
     fn is_insufficient_model_capacity(body: &str) -> bool {
@@ -982,10 +1003,28 @@ mod tests {
     }
 
     #[test]
+    fn test_truncate_for_log() {
+        assert_eq!(KiroProvider::truncate_for_log("short"), "short");
+        let long = "限".repeat(RATE_LIMIT_LOG_BODY_MAX_CHARS + 5);
+        let out = KiroProvider::truncate_for_log(&long);
+        assert_eq!(out.chars().count(), RATE_LIMIT_LOG_BODY_MAX_CHARS + 1);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
     fn test_classify_429_cooldown_and_capacity_exception() {
         assert_eq!(
             KiroProvider::classify_429_cooldown(r#"{"reason":"RATE_LIMIT_EXCEEDED"}"#, None,),
-            Some(Duration::from_secs(60))
+            Some(Duration::from_secs(10))
+        );
+        // 上游给的 Retry-After 比默认值短时按上游来，不再被抬到 60 秒
+        assert_eq!(
+            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(3))),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(0))),
+            Some(Duration::from_secs(1))
         );
         assert_eq!(
             KiroProvider::classify_429_cooldown(
