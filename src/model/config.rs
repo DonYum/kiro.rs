@@ -87,6 +87,20 @@ pub struct Config {
     #[serde(default = "default_load_balancing_mode")]
     pub load_balancing_mode: String,
 
+    /// 上游 429 未带 Retry-After 时的凭据冷却秒数（默认 0，上限 300）
+    ///
+    /// 0 表示不冷却凭据：429 后先切换到本轮没试过的凭据，都试过则指数退避（200ms 起，
+    /// 最长 2s）后重试，总等待受 `rateLimitWaitBudgetSecs` 限制。
+    #[serde(default = "default_rate_limit_cooldown_secs")]
+    pub rate_limit_cooldown_secs: u64,
+
+    /// 所有凭据都在冷却时，单个请求在进程内最多等待多少秒再重试（默认 10，上限 60）
+    ///
+    /// 在预算内等待可以避免把短冷却直接以 429 抛给下游网关，进而触发网关切号和会话漂移。
+    /// 设为 0 恢复旧行为：冷却超过 2 秒立即返回 429 + Retry-After。
+    #[serde(default = "default_rate_limit_wait_budget_secs")]
+    pub rate_limit_wait_budget_secs: u64,
+
     /// 是否开启非流式响应的 thinking 块提取（默认 true）
     ///
     /// 启用后，非流式响应中的 `<thinking>...</thinking>` 标签会被解析为
@@ -147,6 +161,14 @@ fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
 
+fn default_rate_limit_cooldown_secs() -> u64 {
+    0
+}
+
+fn default_rate_limit_wait_budget_secs() -> u64 {
+    10
+}
+
 fn default_extract_thinking() -> bool {
     true
 }
@@ -177,6 +199,8 @@ impl Default for Config {
             proxy_password: None,
             admin_api_key: None,
             load_balancing_mode: default_load_balancing_mode(),
+            rate_limit_cooldown_secs: default_rate_limit_cooldown_secs(),
+            rate_limit_wait_budget_secs: default_rate_limit_wait_budget_secs(),
             extract_thinking: default_extract_thinking(),
             default_endpoint: default_endpoint(),
             endpoints: HashMap::new(),

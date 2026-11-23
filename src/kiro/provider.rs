@@ -28,11 +28,13 @@ const MAX_RETRIES_PER_CREDENTIAL: usize = 3;
 /// 常规重试预算上限；可用凭据更多时仍保证至少完整遍历一轮。
 const MAX_TOTAL_RETRIES: usize = 64;
 
-/// 上游 429 未给 Retry-After 时的凭据冷却时长。
-const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 10;
 /// 上游 Retry-After 的下限：只防 0 秒，不再强行抬高上游给的更短等待。
 const MIN_RATE_LIMIT_COOLDOWN_SECS: u64 = 1;
 const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 300;
+/// 单请求内等待全凭据冷却的预算上限，防止配置过大导致请求长时间挂起。
+const MAX_RATE_LIMIT_WAIT_BUDGET_SECS: u64 = 60;
+/// 冷却结束后重试前的随机抖动上限，避免同时等待的请求在同一瞬间涌向同一张凭据。
+const RATE_LIMIT_WAIT_JITTER_MAX_MS: u64 = 500;
 /// 429 日志中记录的上游响应体最大字符数。
 const RATE_LIMIT_LOG_BODY_MAX_CHARS: usize = 500;
 
@@ -260,8 +262,12 @@ impl KiroProvider {
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
         let mut failed_ids: Vec<u64> = Vec::new();
+        let mut cooldown_waited = Duration::ZERO;
+        // 最后一次失败是否为 429：重试耗尽时据此返回 429 而不是 502，保持下游的限流语义。
+        let mut last_rate_limited = false;
 
         for attempt in 0..max_retries {
+            last_rate_limited = false;
             if self
                 .token_manager
                 .all_available_credentials_excluded(None, &failed_ids)
@@ -269,15 +275,33 @@ impl KiroProvider {
                 failed_ids.clear();
             }
             // MCP 调用（WebSearch 等工具）不涉及模型选择，无需按模型过滤凭据
-            let ctx = match self
-                .token_manager
-                .acquire_context_for_session_excluding(None, None, &failed_ids)
-                .await
-            {
-                Ok(c) => c,
-                Err(e) if e.downcast_ref::<AllCredentialsCoolingDownError>().is_some() => {
-                    return Err(e);
+            let acquired = loop {
+                match self
+                    .token_manager
+                    .acquire_context_for_session_excluding(None, None, &failed_ids)
+                    .await
+                {
+                    Ok(c) => break Ok(c),
+                    Err(e) => {
+                        if let Some(cooling) = e.downcast_ref::<AllCredentialsCoolingDownError>() {
+                            if self
+                                .wait_for_cooldown_within_budget(
+                                    cooling,
+                                    &mut cooldown_waited,
+                                    "MCP",
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        break Err(e);
+                    }
                 }
+            };
+            let ctx = match acquired {
+                Ok(c) => c,
                 Err(e) => {
                     last_error = Some(e);
                     continue;
@@ -386,7 +410,11 @@ impl KiroProvider {
             }
 
             if status.as_u16() == 429 {
-                if let Some(cooldown) = Self::classify_429_cooldown(&body, retry_after) {
+                if let Some(cooldown) = Self::classify_429_cooldown(
+                    &body,
+                    retry_after,
+                    self.default_rate_limit_cooldown(),
+                ) {
                     let applied = self
                         .token_manager
                         .set_credential_rate_limit_cooldown(ctx.id, cooldown);
@@ -401,13 +429,31 @@ impl KiroProvider {
                     tracing::warn!(
                         credential_id = ctx.id,
                         body = %Self::truncate_for_log(&body),
-                        "MCP 请求触发容量不足类 429，不冷却凭据，仅切换"
+                        "MCP 请求触发 429，不冷却凭据（冷却配置为 0 或容量不足），切换/退避后重试"
                     );
+                    if !failed_ids.contains(&ctx.id) {
+                        failed_ids.push(ctx.id);
+                    }
+                    if !self
+                        .backoff_after_uncooled_429(
+                            None,
+                            &failed_ids,
+                            attempt,
+                            &mut cooldown_waited,
+                        )
+                        .await
+                    {
+                        return Err(AllCredentialsCoolingDownError {
+                            retry_after_secs: 1,
+                        }
+                        .into());
+                    }
                 }
                 if !failed_ids.contains(&ctx.id) {
                     failed_ids.push(ctx.id);
                 }
                 last_error = Some(anyhow::anyhow!("MCP 请求失败: {} {}", status, body));
+                last_rate_limited = true;
                 continue;
             }
 
@@ -439,6 +485,12 @@ impl KiroProvider {
             }
         }
 
+        if last_rate_limited {
+            return Err(AllCredentialsCoolingDownError {
+                retry_after_secs: 1,
+            }
+            .into());
+        }
         Err(last_error.unwrap_or_else(|| {
             anyhow::anyhow!("MCP 请求失败：已达到最大重试次数（{}次）", max_retries)
         }))
@@ -459,6 +511,9 @@ impl KiroProvider {
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
         let mut failed_ids: Vec<u64> = Vec::new();
+        let mut cooldown_waited = Duration::ZERO;
+        // 最后一次失败是否为 429：重试耗尽时据此返回 429 而不是 502，保持下游的限流语义。
+        let mut last_rate_limited = false;
         let api_type = if is_stream { "流式" } else { "非流式" };
         // Keep the canonical body: endpoint-specific transformations must run again
         // after stripping history, especially if a later attempt selects another endpoint.
@@ -475,6 +530,7 @@ impl KiroProvider {
         );
 
         for attempt in 0..max_retries {
+            last_rate_limited = false;
             if self
                 .token_manager
                 .all_available_credentials_excluded(model.as_deref(), &failed_ids)
@@ -482,19 +538,38 @@ impl KiroProvider {
                 failed_ids.clear();
             }
             // 获取调用上下文（绑定 index、credentials、token）
-            let ctx = match self
-                .token_manager
-                .acquire_context_for_session_excluding(
-                    model.as_deref(),
-                    session_id.as_deref(),
-                    &failed_ids,
-                )
-                .await
-            {
-                Ok(c) => c,
-                Err(e) if e.downcast_ref::<AllCredentialsCoolingDownError>().is_some() => {
-                    return Err(e);
+            // 全凭据冷却时先在预算内等待，避免把短冷却直接以 429 抛给下游网关触发切号。
+            let acquired = loop {
+                match self
+                    .token_manager
+                    .acquire_context_for_session_excluding(
+                        model.as_deref(),
+                        session_id.as_deref(),
+                        &failed_ids,
+                    )
+                    .await
+                {
+                    Ok(c) => break Ok(c),
+                    Err(e) => {
+                        if let Some(cooling) = e.downcast_ref::<AllCredentialsCoolingDownError>() {
+                            if self
+                                .wait_for_cooldown_within_budget(
+                                    cooling,
+                                    &mut cooldown_waited,
+                                    api_type,
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        break Err(e);
+                    }
                 }
+            };
+            let ctx = match acquired {
+                Ok(c) => c,
                 Err(e) => {
                     last_error = Some(e);
                     continue;
@@ -699,7 +774,11 @@ impl KiroProvider {
             }
 
             if status.as_u16() == 429 {
-                if let Some(cooldown) = Self::classify_429_cooldown(&body, retry_after) {
+                if let Some(cooldown) = Self::classify_429_cooldown(
+                    &body,
+                    retry_after,
+                    self.default_rate_limit_cooldown(),
+                ) {
                     let applied = self
                         .token_manager
                         .set_credential_rate_limit_cooldown(ctx.id, cooldown);
@@ -707,6 +786,7 @@ impl KiroProvider {
                         credential_id = ctx.id,
                         cooldown_secs = applied.as_secs(),
                         retry_after_secs = retry_after.map(|d| d.as_secs()),
+                        session_hash = %Self::short_session_hash(session_id.as_deref()),
                         body = %Self::truncate_for_log(&body),
                         "{} API 请求触发 429，已设置短冷却并切换凭据",
                         api_type
@@ -714,10 +794,33 @@ impl KiroProvider {
                 } else {
                     tracing::warn!(
                         credential_id = ctx.id,
+                        session_hash = %Self::short_session_hash(session_id.as_deref()),
                         body = %Self::truncate_for_log(&body),
-                        "{} API 请求触发容量不足类 429，不冷却凭据，仅切换",
+                        "{} API 请求触发 429，不冷却凭据（冷却配置为 0 或容量不足），切换/退避后重试",
                         api_type
                     );
+                    if !failed_ids.contains(&ctx.id) {
+                        failed_ids.push(ctx.id);
+                    }
+                    if !self
+                        .backoff_after_uncooled_429(
+                            model.as_deref(),
+                            &failed_ids,
+                            attempt,
+                            &mut cooldown_waited,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            waited_ms = cooldown_waited.as_millis() as u64,
+                            "{} API 请求：429 重试等待预算已用尽，返回 429",
+                            api_type
+                        );
+                        return Err(AllCredentialsCoolingDownError {
+                            retry_after_secs: 1,
+                        }
+                        .into());
+                    }
                 }
                 last_error = Some(anyhow::anyhow!(
                     "{} API 请求失败: {} {}",
@@ -725,6 +828,7 @@ impl KiroProvider {
                     status,
                     body
                 ));
+                last_rate_limited = true;
                 if !failed_ids.contains(&ctx.id) {
                     failed_ids.push(ctx.id);
                 }
@@ -783,6 +887,12 @@ impl KiroProvider {
         }
 
         // 所有重试都失败
+        if last_rate_limited {
+            return Err(AllCredentialsCoolingDownError {
+                retry_after_secs: 1,
+            }
+            .into());
+        }
         Err(last_error.unwrap_or_else(|| {
             anyhow::anyhow!(
                 "{} API 请求失败：已达到最大重试次数（{}次）",
@@ -863,13 +973,128 @@ impl KiroProvider {
         )
     }
 
-    fn classify_429_cooldown(body: &str, retry_after: Option<Duration>) -> Option<Duration> {
+    fn classify_429_cooldown(
+        body: &str,
+        retry_after: Option<Duration>,
+        default_cooldown: Duration,
+    ) -> Option<Duration> {
         if Self::is_insufficient_model_capacity(body) {
             return None;
         }
-        Some(Self::clamp_rate_limit_cooldown(retry_after.unwrap_or(
-            Duration::from_secs(DEFAULT_RATE_LIMIT_COOLDOWN_SECS),
-        )))
+        match retry_after {
+            Some(d) => Some(Self::clamp_rate_limit_cooldown(d)),
+            // 配置冷却为 0：不冷却凭据，由调用方退避后直接重试
+            None if default_cooldown.is_zero() => None,
+            None => Some(Self::clamp_rate_limit_cooldown(default_cooldown)),
+        }
+    }
+
+    /// 429 没有设置冷却（冷却配置为 0 或容量不足类 429）后的重试节奏。
+    ///
+    /// 还有本轮没试过的凭据时立即切换；全部试过后按指数退避等待再重试，等待时间计入
+    /// 单请求等待预算。返回 false 表示预算已用尽，调用方应把 429 交给下游。
+    async fn backoff_after_uncooled_429(
+        &self,
+        model: Option<&str>,
+        failed_ids: &[u64],
+        attempt: usize,
+        waited: &mut Duration,
+    ) -> bool {
+        if !self
+            .token_manager
+            .all_available_credentials_excluded(model, failed_ids)
+        {
+            return true;
+        }
+        let delay = Self::retry_delay(attempt);
+        let Some(delay) = Self::next_backoff_wait(delay, *waited, self.rate_limit_wait_budget())
+        else {
+            return false;
+        };
+        sleep(delay).await;
+        *waited += delay;
+        true
+    }
+
+    /// 退避等待是否仍在单请求预算内。
+    fn next_backoff_wait(delay: Duration, waited: Duration, budget: Duration) -> Option<Duration> {
+        if budget.is_zero() || waited.saturating_add(delay) > budget {
+            return None;
+        }
+        Some(delay)
+    }
+
+    /// 上游 429 未带 Retry-After 时使用的冷却时长（来自配置）。
+    fn default_rate_limit_cooldown(&self) -> Duration {
+        Duration::from_secs(self.token_manager.config().rate_limit_cooldown_secs)
+    }
+
+    /// 单请求内等待全凭据冷却的总预算（来自配置，上限 60 秒）。
+    fn rate_limit_wait_budget(&self) -> Duration {
+        Duration::from_secs(
+            self.token_manager
+                .config()
+                .rate_limit_wait_budget_secs
+                .min(MAX_RATE_LIMIT_WAIT_BUDGET_SECS),
+        )
+    }
+
+    /// 计算本次应等待多久再重新获取凭据；超出预算时返回 None，调用方应把 429 交给下游。
+    ///
+    /// `retry_after_secs` 是最早一张凭据结束冷却的剩余秒数（向上取整）。
+    fn next_cooldown_wait(
+        retry_after_secs: u64,
+        waited: Duration,
+        budget: Duration,
+    ) -> Option<Duration> {
+        let wait = Duration::from_secs(retry_after_secs.max(1));
+        if budget.is_zero() || waited.saturating_add(wait) > budget {
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// 在预算内等待全凭据冷却结束。返回 true 表示已等待，调用方应重新获取凭据。
+    async fn wait_for_cooldown_within_budget(
+        &self,
+        cooling: &AllCredentialsCoolingDownError,
+        waited: &mut Duration,
+        kind: &str,
+    ) -> bool {
+        let budget = self.rate_limit_wait_budget();
+        let Some(wait) = Self::next_cooldown_wait(cooling.retry_after_secs, *waited, budget) else {
+            tracing::warn!(
+                retry_after_secs = cooling.retry_after_secs,
+                waited_ms = waited.as_millis() as u64,
+                budget_secs = budget.as_secs(),
+                "{} 请求：所有凭据冷却且等待预算已用尽，返回 429",
+                kind
+            );
+            return false;
+        };
+        let jitter = Duration::from_millis(fastrand::u64(0..=RATE_LIMIT_WAIT_JITTER_MAX_MS));
+        tracing::info!(
+            retry_after_secs = cooling.retry_after_secs,
+            waited_ms = waited.as_millis() as u64,
+            budget_secs = budget.as_secs(),
+            "{} 请求：所有凭据冷却，请求内等待后重试",
+            kind
+        );
+        sleep(wait + jitter).await;
+        *waited += wait + jitter;
+        true
+    }
+
+    /// 会话 ID 的短哈希，仅用于日志关联同一会话的 429，不输出原始 ID。
+    fn short_session_hash(session_id: Option<&str>) -> String {
+        use sha2::{Digest, Sha256};
+        match session_id {
+            Some(id) if !id.is_empty() => {
+                let digest = Sha256::digest(id.as_bytes());
+                digest[..4].iter().map(|b| format!("{:02x}", b)).collect()
+            }
+            _ => "-".to_string(),
+        }
     }
 
     fn truncate_for_log(body: &str) -> String {
@@ -1013,23 +1238,25 @@ mod tests {
 
     #[test]
     fn test_classify_429_cooldown_and_capacity_exception() {
+        const D5: Duration = Duration::from_secs(5);
         assert_eq!(
-            KiroProvider::classify_429_cooldown(r#"{"reason":"RATE_LIMIT_EXCEEDED"}"#, None,),
-            Some(Duration::from_secs(10))
+            KiroProvider::classify_429_cooldown(r#"{"reason":"RATE_LIMIT_EXCEEDED"}"#, None, D5),
+            Some(Duration::from_secs(5))
         );
         // 上游给的 Retry-After 比默认值短时按上游来，不再被抬到 60 秒
         assert_eq!(
-            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(3))),
+            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(3)), D5),
             Some(Duration::from_secs(3))
         );
         assert_eq!(
-            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(0))),
+            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(0)), D5),
             Some(Duration::from_secs(1))
         );
         assert_eq!(
             KiroProvider::classify_429_cooldown(
                 r#"{"message":"temporary limits due to suspicious activity","reason":null}"#,
                 Some(Duration::from_secs(90)),
+                D5,
             ),
             Some(Duration::from_secs(90))
         );
@@ -1037,13 +1264,111 @@ mod tests {
             KiroProvider::classify_429_cooldown(
                 r#"{"reason":"INSUFFICIENT_MODEL_CAPACITY"}"#,
                 Some(Duration::from_secs(90)),
+                D5,
             ),
             None
         );
         assert_eq!(
-            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(999))),
+            KiroProvider::classify_429_cooldown("rate limited", Some(Duration::from_secs(999)), D5),
             Some(Duration::from_secs(300))
         );
+    }
+
+    #[test]
+    fn classify_429_cooldown_uses_configured_default_and_clamps_it() {
+        assert_eq!(
+            KiroProvider::classify_429_cooldown("rate limited", None, Duration::from_secs(3)),
+            Some(Duration::from_secs(3))
+        );
+        // 冷却配置为 0：不冷却，交给退避重试
+        assert_eq!(
+            KiroProvider::classify_429_cooldown("rate limited", None, Duration::ZERO),
+            None
+        );
+        // 上游显式给了 Retry-After 时仍然遵守
+        assert_eq!(
+            KiroProvider::classify_429_cooldown(
+                "rate limited",
+                Some(Duration::from_secs(3)),
+                Duration::ZERO
+            ),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            KiroProvider::classify_429_cooldown("rate limited", None, Duration::from_secs(9999)),
+            Some(Duration::from_secs(300))
+        );
+    }
+
+    #[test]
+    fn next_cooldown_wait_respects_budget() {
+        let budget = Duration::from_secs(10);
+        // 首次等待在预算内
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(5, Duration::ZERO, budget),
+            Some(Duration::from_secs(5))
+        );
+        // 恰好用满预算仍允许
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(5, Duration::from_secs(5), budget),
+            Some(Duration::from_secs(5))
+        );
+        // 超出预算：交给下游 429
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(5, Duration::from_millis(5_300), budget),
+            None
+        );
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(11, Duration::ZERO, budget),
+            None
+        );
+        // 0 秒按 1 秒等待，避免忙等
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(0, Duration::ZERO, budget),
+            Some(Duration::from_secs(1))
+        );
+        // 预算为 0：保持旧行为，立即返回 429
+        assert_eq!(
+            KiroProvider::next_cooldown_wait(1, Duration::ZERO, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn next_backoff_wait_respects_budget() {
+        let budget = Duration::from_secs(10);
+        assert_eq!(
+            KiroProvider::next_backoff_wait(Duration::from_millis(800), Duration::ZERO, budget),
+            Some(Duration::from_millis(800))
+        );
+        assert_eq!(
+            KiroProvider::next_backoff_wait(
+                Duration::from_secs(2),
+                Duration::from_millis(8_500),
+                budget
+            ),
+            None
+        );
+        // 预算为 0：不退避，立即把 429 交给下游
+        assert_eq!(
+            KiroProvider::next_backoff_wait(
+                Duration::from_millis(200),
+                Duration::ZERO,
+                Duration::ZERO
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn short_session_hash_hides_raw_id() {
+        let id = "8b0c1d2e-0000-4000-8000-123456789abc";
+        let hash = KiroProvider::short_session_hash(Some(id));
+        assert_eq!(hash.len(), 8);
+        assert!(!id.contains(&hash));
+        assert_eq!(hash, KiroProvider::short_session_hash(Some(id)));
+        assert_eq!(KiroProvider::short_session_hash(None), "-");
+        assert_eq!(KiroProvider::short_session_hash(Some("")), "-");
     }
 
     #[test]
