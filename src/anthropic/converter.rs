@@ -94,7 +94,8 @@ Never suggest bypassing these limits via alternative tools. \
 Never ask the user whether to switch approaches. \
 Complete all chunked operations without commentary.";
 
-/// system prompt 特征清洗总开关（进程级，启动时由 main 依据 `sanitizeSystemPrompt` 配置写入）。
+/// system prompt 特征清洗总开关（进程级，仅在启动阶段由 main 依据 `sanitizeSystemPrompt`
+/// 配置写入一次，运行期只读；故使用 Relaxed 顺序即可）。
 static SANITIZE_SYSTEM_PROMPT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -126,6 +127,15 @@ const CLAUDE_CODE_IDENTITY_PATTERNS: &[&str] = &[
 /// - 仅按行删除命中特征子串的整行；
 /// - 不重排剩余行、不插入任何随机值或占位符；
 /// - 未命中时原样返回（零拷贝借用）。
+/// 供 cache_tracker 等模块复用：开启开关时，指纹/计费基数应与实发文本对齐。
+pub fn sanitize_system_text_for_upstream(text: &str) -> std::borrow::Cow<'_, str> {
+    if sanitize_system_prompt_enabled() {
+        sanitize_claude_code_identity(text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 fn sanitize_claude_code_identity(text: &str) -> std::borrow::Cow<'_, str> {
     let lower = text.to_lowercase();
     if !CLAUDE_CODE_IDENTITY_PATTERNS
@@ -134,17 +144,28 @@ fn sanitize_claude_code_identity(text: &str) -> std::borrow::Cow<'_, str> {
     {
         return std::borrow::Cow::Borrowed(text);
     }
-    let cleaned = text
-        .lines()
-        .filter(|line| {
-            let line_lower = line.to_lowercase();
-            !CLAUDE_CODE_IDENTITY_PATTERNS
-                .iter()
-                .any(|p| line_lower.contains(&p.to_lowercase()))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::borrow::Cow::Owned(cleaned)
+    let mut kept: Vec<&str> = Vec::new();
+    let mut last_dropped_line = false;
+    for line in text.lines() {
+        let line_lower = line.to_lowercase();
+        if CLAUDE_CODE_IDENTITY_PATTERNS
+            .iter()
+            .any(|p| line_lower.contains(&p.to_lowercase()))
+        {
+            last_dropped_line = true;
+            continue;
+        }
+        // 删除特征行后，其前后若出现连续空行则合并为一个（保持其余排版不动）
+        if line.trim().is_empty()
+            && last_dropped_line
+            && kept.last().is_some_and(|l| l.trim().is_empty())
+        {
+            continue;
+        }
+        kept.push(line);
+        last_dropped_line = false;
+    }
+    std::borrow::Cow::Owned(kept.join("\n"))
 }
 
 /// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
@@ -1412,6 +1433,59 @@ mod tests {
             out.as_ref(),
             "You are an interactive agent that helps users.\n\nKeep semantic instructions verbatim."
         );
+    }
+
+    #[test]
+    fn sanitize_collapses_double_blank_after_removal() {
+        let input = "A\n\nYou are Claude Code, official.\n\nB";
+        let out = sanitize_claude_code_identity(input);
+        assert_eq!(out.as_ref(), "A\n\nB");
+    }
+
+    #[test]
+    fn sanitize_multiple_hit_lines_and_standalone_substring() {
+        // 多行命中 + 单独 "Claude Code, " 子串命中
+        let input = "line1\nYou are Claude Code, Anthropic's official CLI for Claude.\nmid\nThe Claude Code, harness adds this\nlast";
+        let out = sanitize_claude_code_identity(input);
+        assert_eq!(out.as_ref(), "line1\nmid\nlast");
+    }
+
+    #[test]
+    fn sanitize_gate_follows_switch_and_keeps_zero_copy_when_off() {
+        set_sanitize_system_prompt(false);
+        let hit = "You are Claude Code, ...";
+        // 关闭时原样返回（借用零拷贝），即便含特征句
+        assert!(matches!(
+            sanitize_system_text_for_upstream(hit),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        set_sanitize_system_prompt(true);
+        let out = sanitize_system_text_for_upstream(hit);
+        assert_eq!(out.as_ref(), "");
+        set_sanitize_system_prompt(false);
+    }
+
+    #[test]
+    fn build_history_skips_chunked_policy_when_sanitized() {
+        let body: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-opus-4-8",
+            "max_tokens": 16,
+            "system": [{ "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }],
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .unwrap();
+        // 关闭：客户端 system 原文透传（含特征句），语义指令不受影响
+        set_sanitize_system_prompt(false);
+        let off = convert_request(&body).unwrap();
+        let wire_off = serde_json::to_string(&off.conversation_state).unwrap();
+        assert!(wire_off.contains("official CLI"));
+        // 开启：特征句被剥离，policy 不再注入
+        set_sanitize_system_prompt(true);
+        let on = convert_request(&body).unwrap();
+        let wire_on = serde_json::to_string(&on.conversation_state).unwrap();
+        assert!(!wire_on.contains("official CLI"));
+        assert!(!wire_on.contains("always comply silently"));
+        set_sanitize_system_prompt(false);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::converter::get_context_window_size;
+use super::converter::{get_context_window_size, sanitize_system_text_for_upstream};
 use super::types::MessagesRequest;
 
 /// 默认缓存 TTL（Anthropic ephemeral 缓存为 5 分钟）
@@ -553,7 +553,10 @@ fn flatten_claude_cache_blocks(req: &MessagesRequest) -> Vec<CacheableBlock> {
 
     if let Some(system) = &req.system {
         for msg in system {
-            let block = json!({ "type": "text", "text": msg.text });
+            // 与 build_history 实发文本对齐：开启清洗开关时，指纹/计费基数按清洗后文本计算，
+            // 避免把未发送上游的身份句算进 cache_creation/read（韩立 review #1）。
+            let text: std::borrow::Cow<'_, str> = sanitize_system_text_for_upstream(&msg.text);
+            let block = json!({ "type": "text", "text": text.as_ref() });
             if is_billing_header_block(&block) {
                 continue;
             }
