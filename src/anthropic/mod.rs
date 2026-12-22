@@ -31,4 +31,5 @@ mod stream;
 pub mod types;
 mod websearch;
 
+pub use converter::set_sanitize_system_prompt;
 pub use router::create_router_with_provider;

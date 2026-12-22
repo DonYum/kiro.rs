@@ -108,6 +108,15 @@ pub struct Config {
     #[serde(default = "default_extract_thinking")]
     pub extract_thinking: bool,
 
+    /// 是否对上游 system prompt 做 Claude Code 特征清洗（默认 false）
+    ///
+    /// 开启后，在把客户端 `system` 文本转发进 Kiro history 之前，按子串匹配
+    /// 剥离已知的 Claude Code 身份特征句（疑似触发上游风控导致号级限用/掉模型），
+    /// 并且不再追加反代注入的 SYSTEM_CHUNKED_POLICY。仅删除命中片段，
+    /// 不重排、不加随机值，以尽量保住 prompt cache 前缀命中。
+    #[serde(default)]
+    pub sanitize_system_prompt: bool,
+
     /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "ide"）
     #[serde(default = "default_endpoint")]
     pub default_endpoint: String,
@@ -202,6 +211,7 @@ impl Default for Config {
             rate_limit_cooldown_secs: default_rate_limit_cooldown_secs(),
             rate_limit_wait_budget_secs: default_rate_limit_wait_budget_secs(),
             extract_thinking: default_extract_thinking(),
+            sanitize_system_prompt: false,
             default_endpoint: default_endpoint(),
             endpoints: HashMap::new(),
             config_path: None,

@@ -156,6 +156,12 @@ async fn main() {
         tls_backend: config.tls_backend,
     });
 
+    // 依据配置开启 system prompt 特征清洗（默认关闭；详见 converter::sanitize_claude_code_identity）
+    if config.sanitize_system_prompt {
+        tracing::info!("system prompt 特征清洗已启用 (sanitizeSystemPrompt=true)");
+    }
+    anthropic::set_sanitize_system_prompt(config.sanitize_system_prompt);
+
     // 构建 Anthropic API 路由（profile_arn 由 provider 层根据实际凭据动态注入）
     let anthropic_app = anthropic::create_router_with_provider(
         &api_key,

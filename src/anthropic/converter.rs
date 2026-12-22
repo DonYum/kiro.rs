@@ -94,6 +94,59 @@ Never suggest bypassing these limits via alternative tools. \
 Never ask the user whether to switch approaches. \
 Complete all chunked operations without commentary.";
 
+/// system prompt 特征清洗总开关（进程级，启动时由 main 依据 `sanitizeSystemPrompt` 配置写入）。
+static SANITIZE_SYSTEM_PROMPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 设置 system prompt 特征清洗开关（仅应在进程启动阶段调用一次）。
+pub fn set_sanitize_system_prompt(enabled: bool) {
+    SANITIZE_SYSTEM_PROMPT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 读取当前是否启用 system prompt 特征清洗。
+pub fn sanitize_system_prompt_enabled() -> bool {
+    SANITIZE_SYSTEM_PROMPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Claude Code / 官方客户端身份特征子串（大小写不敏感匹配，命中即整行删除）。
+///
+/// 依据：上游疑似按 system prompt 中的客户端特征检测反代流量并触发号级限用。
+/// 只收录身份/品牌类特征句，不碰语义指令（工具策略、安全规则等保留原文与顺序）。
+const CLAUDE_CODE_IDENTITY_PATTERNS: &[&str] = &[
+    "You are Claude Code",
+    "Claude Code, ",
+    "built by Anthropic",
+    "developed by Anthropic",
+    "Anthropic's official CLI",
+];
+
+/// 对单段 system 文本做 Claude Code 特征清洗（纯函数，便于单测与后续复用）。
+///
+/// 行为约束（为保住 prompt cache 前缀命中）：
+/// - 仅按行删除命中特征子串的整行；
+/// - 不重排剩余行、不插入任何随机值或占位符；
+/// - 未命中时原样返回（零拷贝借用）。
+fn sanitize_claude_code_identity(text: &str) -> std::borrow::Cow<'_, str> {
+    let lower = text.to_lowercase();
+    if !CLAUDE_CODE_IDENTITY_PATTERNS
+        .iter()
+        .any(|p| lower.contains(&p.to_lowercase()))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let cleaned = text
+        .lines()
+        .filter(|line| {
+            let line_lower = line.to_lowercase();
+            !CLAUDE_CODE_IDENTITY_PATTERNS
+                .iter()
+                .any(|p| line_lower.contains(&p.to_lowercase()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::borrow::Cow::Owned(cleaned)
+}
+
 /// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
 /// 严格对照版本号
 pub fn map_model(model: &str) -> Option<String> {
@@ -1024,8 +1077,12 @@ fn build_history(
             .join("\n");
 
         if !system_content.is_empty() {
-            // 追加分块写入策略到系统消息
-            let system_content = format!("{}\n{}", system_content, SYSTEM_CHUNKED_POLICY);
+            // 特征清洗开启时：剥离 Claude Code 身份特征句，且不再追加反代注入的分块写入策略
+            let system_content = if sanitize_system_prompt_enabled() {
+                sanitize_claude_code_identity(&system_content).into_owned()
+            } else {
+                format!("{}\n{}", system_content, SYSTEM_CHUNKED_POLICY)
+            };
 
             // 注入thinking标签到系统消息最前面（如果需要且不存在）
             let final_content = if let Some(ref prefix) = thinking_prefix {
@@ -1344,6 +1401,37 @@ fn merge_assistant_messages(
 
 #[cfg(test)]
 mod tests {
+
+    // ---- system prompt 特征清洗测试 ----
+
+    #[test]
+    fn sanitize_removes_identity_lines_keeps_order() {
+        let input = "You are an interactive agent that helps users.\n\nYou are Claude Code, Anthropic's official CLI for Claude.\nKeep semantic instructions verbatim.";
+        let out = sanitize_claude_code_identity(input);
+        assert_eq!(
+            out.as_ref(),
+            "You are an interactive agent that helps users.\n\nKeep semantic instructions verbatim."
+        );
+    }
+
+    #[test]
+    fn sanitize_noop_without_feature_is_borrowed() {
+        let plain = "普通系统提示词，不含任何客户端特征。";
+        let miss = sanitize_claude_code_identity(plain);
+        assert!(matches!(miss, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(miss.as_ref(), plain);
+    }
+
+    #[test]
+    fn sanitize_toggle_roundtrip() {
+        // 默认关闭：build_history 走 SYSTEM_CHUNKED_POLICY 追加分支
+        set_sanitize_system_prompt(false);
+        assert!(!sanitize_system_prompt_enabled());
+        set_sanitize_system_prompt(true);
+        assert!(sanitize_system_prompt_enabled());
+        // 复原全局状态，避免影响同文件其他用例
+        set_sanitize_system_prompt(false);
+    }
     use super::*;
 
     #[test]
